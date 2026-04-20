@@ -1,189 +1,236 @@
 #!/usr/bin/env python3
+import base64
 import json
-
-import boto3
-import os
 import logging
+import os
+from urllib.parse import parse_qs
+
+import braintree
 from slack_sdk import WebClient
 from slack_sdk.errors import SlackApiError
-import base64
-import urllib.parse
-from urllib.parse import urlparse, parse_qs
-import braintree
 
 logger = logging.getLogger()
-logger.setLevel(logging.INFO) # Or logging.DEBUG, logging.WARNING, etc.
+logger.setLevel(logging.INFO)
 
-# Environment variable for Slack channel ID, or use fallback
-channel_id = os.environ.get("SLACK_CHANNEL_ID")
-
-ses_client = boto3.client('ses', region_name='us-east-1')  # Change region as needed
-slack_client = WebClient(token=os.environ.get("SLACK_BOT_TOKEN"))
-
-# Environment variable for CC email
-CC_EMAIL = os.environ.get("CC_EMAIL")
-SENDER_EMAIL = os.environ.get("SENDER_EMAIL")  # Must be verified in SES
+CHANNEL_ID = os.environ.get("SLACK_CHANNEL_ID")
+SLACK_BOT_TOKEN = os.environ.get("SLACK_BOT_TOKEN")
 BT_MERCHANT_ID = os.environ.get("BT_MERCHANT_ID")
 BT_PUBLIC_KEY = os.environ.get("BT_PUBLIC_KEY")
 BT_PRIVATE_KEY = os.environ.get("BT_PRIVATE_KEY")
-BT_ENV = os.environ.get("BT_ENV","production")
+BT_ENV = os.environ.get("BT_ENV", "production").lower()
 
-if not BT_MERCHANT_ID or not BT_PUBLIC_KEY or not BT_PRIVATE_KEY:
-    logger.error("Missing Braintree environment variables")
-    exit(1)
-# Initialize your Braintree gateway
+slack_client = WebClient(token=SLACK_BOT_TOKEN) if SLACK_BOT_TOKEN else None
 
-if BT_ENV.lower() == "sandbox":
-  gateway = braintree.BraintreeGateway(
-  braintree.Configuration(braintree.Environment.Sandbox,
-        merchant_id=BT_MERCHANT_ID, public_key=BT_PUBLIC_KEY, private_key=BT_PRIVATE_KEY)
-)
-else:
-  gateway = braintree.BraintreeGateway(
-  braintree.Configuration(braintree.Environment.Production,
-        merchant_id=BT_MERCHANT_ID, public_key=BT_PUBLIC_KEY, private_key=BT_PRIVATE_KEY)
-)
+SUBSCRIPTION_EVENTS = {
+    braintree.WebhookNotification.Kind.SubscriptionWentActive,
+    braintree.WebhookNotification.Kind.SubscriptionCanceled,
+    braintree.WebhookNotification.Kind.SubscriptionWentPastDue,
+    braintree.WebhookNotification.Kind.SubscriptionChargedUnsuccessfully,
+    braintree.WebhookNotification.Kind.SubscriptionChargedSuccessfully,
+}
 
-result="NaN"
-why="NaN"
-whymore="NaN"
-email="NaN"
-gateway_rejection = "NaN"
 
-def handle_SettlementFailure(webhook_notification, kind):
-    logger.debug(f"Handling a {kind} event.")
-    try:
-        trans=webhook_notification.transaction
-        if trans:
-            answer=trans.processor_response_type
-            why = trans.processor_response_text
-            whymore = trans.additional_processor_response
-            who = trans.customer_details.first_name + " " + trans.customer_details.last_name
-            email = trans.customer_details.email
-            gateway_rejection = trans.gateway_rejection_reason
-        mess=f"Braintree reports {kind}, {answer} due to {why} ({whymore}) for {who} mailto:{email}."
-        logger.info(mess)
-        result = slack_client.chat_postMessage(channel=channel_id,
-        text=mess
+def response(status_code: int, message: str) -> dict:
+    return {
+        "statusCode": status_code,
+        "body": json.dumps({"message": message}),
+    }
+
+
+def get_gateway() -> braintree.BraintreeGateway:
+    missing = [
+        name
+        for name, value in (
+            ("BT_MERCHANT_ID", BT_MERCHANT_ID),
+            ("BT_PUBLIC_KEY", BT_PUBLIC_KEY),
+            ("BT_PRIVATE_KEY", BT_PRIVATE_KEY),
         )
-        logger.info(result)
+        if not value
+    ]
+    if missing:
+        raise RuntimeError(
+            f"Missing required Braintree environment variables: {', '.join(missing)}"
+        )
 
-    except SlackApiError as e:
-        logger.error(str(e))
-        return {  "statusCode": 500,
-            "body": json.dumps({"Slack error": str(e)})
-        }
-    except Exception as e:
-        logger.error(str(e))
-        return {
-            "statusCode": 500,
-            "body": json.dumps({"error": str(e)})
-        }
+    environment = (
+        braintree.Environment.Sandbox
+        if BT_ENV == "sandbox"
+        else braintree.Environment.Production
+    )
 
-def handle_SubscriptionFailure(webhook_notification, kind):
-    logger.debug(f"Handling a {kind} event.")
-    try:
-        plan = webhook_notification.subscription.plan_id
-        overdue = webhook_notification.subscription.days_past_due
-        # Probably shouldn't assume USD as the currency.
-        price = "$" + str(webhook_notification.subscription.price)
-        trans=webhook_notification.subscription.transactions[0]
-        if trans:
-            who = trans.customer_details.first_name + " " + trans.customer_details.last_name
-            email = trans.customer_details.email
-        mess=f"Braintree reports {kind} for plan  {plan} at subscription rate {price} for {who} mailto:{email}."
-        if (overdue > 0):
-            mess += f" {overdue} days overdue."
-        logger.info(mess)
-        result = slack_client.chat_postMessage(channel=channel_id,text=mess)
-        logger.info(result)
+    return braintree.BraintreeGateway(
+        braintree.Configuration(
+            environment,
+            merchant_id=BT_MERCHANT_ID,
+            public_key=BT_PUBLIC_KEY,
+            private_key=BT_PRIVATE_KEY,
+        )
+    )
 
-    except SlackApiError as e:
-        logger.error(str(e))
-        return {  "statusCode": 500,
-            "body": json.dumps({"Slack error": str(e)})
-        }
-    except Exception as e:
-        logger.error(str(e))
-        return {
-            "statusCode": 500,
-            "body": json.dumps({"error": str(e)})
-        }
+
+def post_to_slack(message: str) -> None:
+    if not CHANNEL_ID:
+        raise RuntimeError("Missing required environment variable: SLACK_CHANNEL_ID")
+    if not slack_client:
+        raise RuntimeError("Missing required environment variable: SLACK_BOT_TOKEN")
+
+    result = slack_client.chat_postMessage(channel=CHANNEL_ID, text=message)
+    logger.info("Posted Slack message: %s", result["ts"])
+
+
+def customer_display(customer_details) -> tuple[str, str]:
+    if not customer_details:
+        return "Unknown customer", "unknown email"
+
+    first_name = (customer_details.first_name or "").strip()
+    last_name = (customer_details.last_name or "").strip()
+    full_name = " ".join(part for part in (first_name, last_name) if part).strip()
+
+    return full_name or "Unknown customer", customer_details.email or "unknown email"
+
+
+def format_date(value) -> str:
+    return value.isoformat() if hasattr(value, "isoformat") else str(value or "unknown")
+
+
+def join_details(parts: list[str]) -> str:
+    return " | ".join(part for part in parts if part)
+
+
+def handle_settlement_failure(webhook_notification, kind: str) -> None:
+    transaction = getattr(webhook_notification, "transaction", None)
+    if not transaction:
+        raise ValueError(f"{kind} webhook did not include a transaction")
+
+    answer = transaction.processor_response_type or "unknown response type"
+    reason = transaction.processor_response_text or "unknown reason"
+    details = transaction.additional_processor_response or "no extra details"
+    who, email = customer_display(transaction.customer_details)
+    gateway_rejection = transaction.gateway_rejection_reason
+
+    message = (
+        f"Braintree reports {kind}, {answer} due to {reason} ({details}) "
+        f"for {who} mailto:{email}."
+    )
+    if gateway_rejection:
+        message += f" Gateway rejection: {gateway_rejection}."
+
+    logger.info(message)
+    post_to_slack(message)
+
+
+def handle_subscription_event(webhook_notification, kind: str) -> None:
+    subscription = getattr(webhook_notification, "subscription", None)
+    if not subscription:
+        raise ValueError(f"{kind} webhook did not include a subscription")
+
+    plan = subscription.plan_id or "unknown plan"
+    subscription_id = getattr(subscription, "id", None) or "unknown subscription"
+    status = getattr(subscription, "status", None) or "unknown status"
+    overdue = subscription.days_past_due or 0
+    price = subscription.price
+    price_display = f"${price}" if price is not None else "unknown price"
+    next_billing_date = format_date(getattr(subscription, "next_billing_date", None))
+    billing_period_start = format_date(
+        getattr(subscription, "billing_period_start_date", None)
+    )
+    billing_period_end = format_date(
+        getattr(subscription, "billing_period_end_date", None)
+    )
+    next_bill_amount = getattr(subscription, "next_bill_amount", None)
+    next_bill_display = (
+        f"${next_bill_amount}" if next_bill_amount is not None else "unknown next bill"
+    )
+
+    transaction = subscription.transactions[0] if subscription.transactions else None
+    who, email = customer_display(
+        transaction.customer_details if transaction else None
+    )
+    transaction_id = getattr(transaction, "id", None) or "n/a"
+    transaction_status = getattr(transaction, "status", None) or "n/a"
+    transaction_amount = getattr(transaction, "amount", None)
+    transaction_amount_display = (
+        f"${transaction_amount}" if transaction_amount is not None else "n/a"
+    )
+
+    summary = (
+        f"Braintree reports {kind} for subscriber {who} mailto:{email}. "
+        f"Subscription {subscription_id} on plan {plan} is {status} at {price_display}."
+    )
+    details = [
+        f"next bill {next_bill_display} on {next_billing_date}",
+        f"billing period {billing_period_start} to {billing_period_end}",
+        f"transaction {transaction_id} status {transaction_status} amount {transaction_amount_display}",
+    ]
+
+    message = f"{summary} {join_details(details)}."
+    if overdue > 0:
+        message += f" {overdue} days overdue."
+
+    logger.info(message)
+    post_to_slack(message)
+
+
+def parse_webhook_fields(event: dict) -> tuple[str, str]:
+    body = event.get("body")
+    if not body:
+        raise ValueError("Missing event body")
+
+    is_base64_encoded = event.get("isBase64Encoded", False)
+    if is_base64_encoded:
+        try:
+            body = base64.b64decode(body).decode("utf-8")
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise ValueError("Event body is not valid base64-encoded UTF-8") from exc
+
+    params = parse_qs(body, keep_blank_values=True)
+    bt_signature = params.get("bt_signature", [None])[0]
+    bt_payload = params.get("bt_payload", [None])[0]
+
+    if not bt_signature or not bt_payload:
+        raise ValueError("Missing bt_signature and/or bt_payload in request body")
+
+    return bt_signature, bt_payload
+
 
 def lambda_handler(event, context):
-    logger.debug(f"Received event: {json.dumps(event)}")
+    del context  # Unused in this Lambda handler.
 
-    if 'body' in event and event['body']:
-        logger.debug("Got body {event['body']}.")
-    else:
-        logger.error("Event has no body, cannot proceed")
-        return {
-                "statusCode": 400,
-                "body": json.dumps({"message": "Missing event body"})
-            }
+    logger.debug("Received event: %s", json.dumps(event))
 
-    bt_payload=str("NAN")
-    bt_signature =str("NAN")
     try:
-        # Parse the Braintree webhook
-        body = (event.get("body"))
-        decoded = base64.b64decode(body).decode("UTF-8")
-        parsed = urlparse("?" + decoded)
-        params = parse_qs(parsed.query)
-        if "bt_signature" in params and "bt_payload" in params:
-            bt_signature = params["bt_signature"][0]
-            bt_payload = params["bt_payload"][0]
-            logger.debug(f"signature={bt_signature},payload={bt_payload}.")
-        else:
-            logger.error("Missing bt_signature and/or bt_payload in params")
-            return {
-                "statusCode": 400,
-                "body": json.dumps({"message": "Missing bt_signature and/or bt_payload in params"})
-            }
-        webhook_notification = gateway.webhook_notification.parse(str(bt_signature),bt_payload)
-        kind=webhook_notification.kind
-        logger.info(f"kind={kind}")
-
-        result = slack_client.chat_postMessage(
-            channel=channel_id,
-            text=f"Braintree sent {kind} event."
+        bt_signature, bt_payload = parse_webhook_fields(event)
+        webhook_notification = get_gateway().webhook_notification.parse(
+            bt_signature, bt_payload
         )
-        logger.info(result)
+        kind = webhook_notification.kind
+        logger.info("Received Braintree webhook kind=%s", kind)
 
-    except SlackApiError as e:
-        logger.error(str(e))
+        post_to_slack(f"Braintree sent {kind} event.")
 
-    if (kind == braintree.WebhookNotification.Kind.Check):
-        logger.info(f"Handled a {kind} test event.")
-        return {
-            "statusCode": 200,
-            "body": json.dumps({"message": "Handled a webhook test event."})
-        }
+        if kind == braintree.WebhookNotification.Kind.Check:
+            logger.info("Handled webhook test event.")
+            return response(200, "Handled a webhook test event.")
 
-    if kind in [
-        "subscription_canceled",
-        "subscription_went_past_due",
-        "subscription_charged_unsuccessfully",
-        "subscription_charged_successfully"
-        ]:
-        handle_SubscriptionFailure(webhook_notification, kind)
-        logger.info(f"Handled a {kind} event.")
-        return {
-            "statusCode": 200,
-            "body": json.dumps({"message": f"Handled the {kind} event."})
-        }
+        if kind in SUBSCRIPTION_EVENTS:
+            handle_subscription_event(webhook_notification, kind)
+            logger.info("Handled subscription event %s.", kind)
+            return response(200, f"Handled the {kind} event.")
 
-    if(kind == braintree.WebhookNotification.Kind.TransactionSettlementDecline):
-        handle_SettlementFailure(webhook_notification, kind)
-        logger.info(f"Handled a {kind} event.")
-        return {
-            "statusCode": 200,
-            "body": json.dumps({"message": f"Handled the {kind} event."})
-        }
+        if kind == braintree.WebhookNotification.Kind.TransactionSettlementDecline:
+            handle_settlement_failure(webhook_notification, kind)
+            logger.info("Handled settlement event %s.", kind)
+            return response(200, f"Handled the {kind} event.")
 
-    # Just return if this isn't a failed transaction
-    logger.info(f"Handled a {kind} event.")
-    return {
-        "statusCode": 200,
-        "body": json.dumps({f"message": f"Unsupported event {kind}"})
-        }
+        logger.info("Ignoring unsupported event %s.", kind)
+        return response(200, f"Unsupported event {kind}")
+
+    except ValueError as exc:
+        logger.error("Invalid webhook request: %s", exc)
+        return response(400, str(exc))
+    except SlackApiError as exc:
+        logger.error("Slack API error: %s", exc)
+        return response(500, f"Slack error: {exc}")
+    except Exception as exc:
+        logger.exception("Unexpected webhook processing error")
+        return response(500, str(exc))
